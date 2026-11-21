@@ -38,7 +38,7 @@ DISTRO_CODE_TO_NAME = {
     'ubuntu2204': 'Ubuntu 22.04 LTS (Jammy Jellyfish)',
     'ubuntu2404': 'Ubuntu 24.04 LTS (Noble Numbat)',
     'ubuntu2510': 'Ubuntu 25.10 (Questing Quokka)',
-    'ubuntu2604': 'Ubuntu 26.04 (Resolute Raccoon)',
+    'ubuntu2604': 'Ubuntu 26.04 LTS (Resolute Raccoon)',
     'ubuntu2610': 'Ubuntu 26.10 (Stonking Stingray)',
     'ubuntu2704': 'Ubuntu 27.04 (Tenacious T-Rex)',
     'debian11': 'Debian 11 (Bullseye)',
