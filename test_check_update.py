@@ -46,8 +46,14 @@ TESTS = \
      ('6.0.6', LATEST_BETA, None),
      ('6.0.7', None, None))
 
+TESTS_WITHOUT_BETA = (
+    ('6.0.5', LATEST_STABLE, None),
+    ('6.0.6', None, None),
+)
 
-def do_test(app_version, version1_expected, version2_expected, base_url=bleachbit.base_url, os_version=None):
+
+def do_test(app_version, version1_expected, version2_expected,
+            base_url=bleachbit.base_url, os_version=None, *, check_beta=True):
     """Do a single test
 
     Args:
@@ -63,7 +69,7 @@ def do_test(app_version, version1_expected, version2_expected, base_url=bleachbi
         bleachbit.Network._get_os_name_version = lambda: os_version
 
     try:
-        print('\n', '*' * 10, app_version)
+        print('\n', '*' * 10, f'{app_version} (check_beta={check_beta})')
         bleachbit.APP_VERSION = app_version
         # Bypass cohort throttling while still applying the stable and beta
         # eligibility rules for this client.
@@ -73,7 +79,7 @@ def do_test(app_version, version1_expected, version2_expected, base_url=bleachbi
         v2e = version2_expected
 
         start_time = time.time()
-        cu = bleachbit.Update.check_updates(True, False, None, None)
+        cu = bleachbit.Update.check_updates(check_beta, False, None, None)
         elapsed_time_ms = (time.time() - start_time) * 1000
 
         print(f'returned={cu}, time={elapsed_time_ms:.2f}ms')
@@ -122,15 +128,17 @@ def main():
     success_count = 0
     error_count = 0
 
-    for (app_version, version1_expected, version2_expected) in TESTS:
-        elapsed_time_ms, test_success = do_test(
-            app_version, version1_expected, version2_expected, base_url)
-        test_count += 1
-        times_ms.append(elapsed_time_ms)
-        if test_success:
-            success_count += 1
-        else:
-            error_count += 1
+    for check_beta, cases in ((True, TESTS), (False, TESTS_WITHOUT_BETA)):
+        for app_version, version1_expected, version2_expected in cases:
+            elapsed_time_ms, test_success = do_test(
+                app_version, version1_expected, version2_expected, base_url,
+                check_beta=check_beta)
+            test_count += 1
+            times_ms.append(elapsed_time_ms)
+            if test_success:
+                success_count += 1
+            else:
+                error_count += 1
 
     # Windows 6.0 (Vista) specific tests
     # Users on old Windows should be offered the legacy version.
