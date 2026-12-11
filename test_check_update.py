@@ -22,8 +22,8 @@ sys.path.append(dir_bb_root)
 import bleachbit  # noqa: E402
 import bleachbit.Update  # noqa: E402
 
-LATEST_STABLE = '6.0.2'
-LATEST_BETA = '6.0.3 (beta)'  # no current beta release being promoted
+LATEST_STABLE = '6.0.6'
+LATEST_BETA = '6.0.7 (beta)'
 LEGACY_WINDOWS = '4.7.0'  # version of BleachBit for legacy Windows
 # tuple in the format
 # (current version sent, version returned 1, version returned 2)
@@ -34,12 +34,17 @@ TESTS = \
      ('4.6.2', LATEST_STABLE, None),
      ('5.0.0', LATEST_STABLE, None),
      ('5.0.2', LATEST_STABLE, None),
-     ('5.1.0', LATEST_STABLE, None),
-     ('5.1.1', LATEST_STABLE, None),
+     ('5.1.0', LATEST_STABLE, LATEST_BETA),
+     ('5.1.1', LATEST_STABLE, LATEST_BETA),
+     ('5.1.2', LATEST_STABLE, LATEST_BETA),
      ('6.0.0', LATEST_STABLE, None),
-     ('6.0.1', LATEST_STABLE, None),
-     ('6.0.2', LATEST_BETA, None),
-     ('6.0.3', None, None))
+     ('6.0.1', LATEST_STABLE, LATEST_BETA),
+     ('6.0.2', LATEST_STABLE, None),
+     ('6.0.3', LATEST_STABLE, LATEST_BETA),
+     ('6.0.4', LATEST_STABLE, None),
+     ('6.0.5', LATEST_STABLE, LATEST_BETA),
+     ('6.0.6', LATEST_BETA, None),
+     ('6.0.7', None, None))
 
 
 def do_test(app_version, version1_expected, version2_expected, base_url=bleachbit.base_url, os_version=None):
@@ -60,7 +65,9 @@ def do_test(app_version, version1_expected, version2_expected, base_url=bleachbi
     try:
         print('\n', '*' * 10, app_version)
         bleachbit.APP_VERSION = app_version
-        bleachbit.update_check_url = f'{base_url}/update/{bleachbit.APP_VERSION}'
+        # Bypass cohort throttling while still applying the stable and beta
+        # eligibility rules for this client.
+        bleachbit.update_check_url = f'{base_url}/update/{bleachbit.APP_VERSION}?force_update=1'
 
         v1e = version1_expected  # e=expected
         v2e = version2_expected
@@ -71,8 +78,12 @@ def do_test(app_version, version1_expected, version2_expected, base_url=bleachbi
 
         print(f'returned={cu}, time={elapsed_time_ms:.2f}ms')
 
+        if cu is None:
+            print(f'ERROR: update check failed for version {app_version}')
+            return elapsed_time_ms, False
+
         test_success = True
-        if cu == ():
+        if not cu:
             v1r = None  # r=returned
             v2r = None
         else:
@@ -198,9 +209,8 @@ def main():
             success_count += 1
         test_count += 1
     except requests.RequestException as e:
-        # Network error considered a pass for invalid path (treated as error on server side)
-        print(f"Invalid path test raised exception (treated as pass): {e}")
-        success_count += 1
+        print(f"ERROR: Invalid path test raised exception: {e}")
+        error_count += 1
         test_count += 1
 
     print(
@@ -211,7 +221,8 @@ def main():
         max_time = max(times_ms)
         print(
             f"  min/avg/max = {min_time:.2f}/{avg_time:.2f}/{max_time:.2f} ms")
+    return 1 if error_count else 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
