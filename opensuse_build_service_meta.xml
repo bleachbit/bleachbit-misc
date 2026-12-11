@@ -53,11 +53,6 @@
     <arch>aarch64</arch>
     <arch>x86_64</arch>
   </repository>
-  <repository name="Fedora_43">
-    <path project="Fedora:43" repository="standard"/>
-    <arch>aarch64</arch>
-    <arch>x86_64</arch>
-  </repository>
   <repository name="Debian_13">
     <path project="Debian:13" repository="standard"/>
     <arch>x86_64</arch>
