@@ -7,23 +7,33 @@
 # This work is licensed under the terms of the GNU GPL, version 3 or
 # later.  See the COPYING file in the top-level directory.
 
-"""Summarize translation changes over a git commit range."""
+"""Summarize translation changes in HTML for release notes.
+
+Requires Babel and polib (`python3 -m pip install Babel polib`).
+"""
+
+from __future__ import annotations
 
 import argparse
-import os
+import html
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
-from typing import Dict, List, Optional
+from pathlib import Path
+from urllib.parse import quote
+
+from babel import Locale, UnknownLocaleError
+from polib import pofile
 
 
 WEBLATE_URL_TEMPLATE = 'https://hosted.weblate.org/projects/bleachbit/main/%s/'
-MSGSTR_PATTERN = re.compile(r'\+msgstr\s+"(.*)"\s*$')
-MULTILINE_MSGSTR_PATTERN = re.compile(r'\+"(.+)"')
-MAX_LOOKAHEAD_LINES = 20
+RELEASE_NOTE_NAMES = {
+    'kab': 'Kabyle (Tazwawt)',
+    'zh_CN': 'Simplified Chinese',
+    'zh_TW': 'Traditional Chinese',
+}
 
 # Matches a bare version number like "6.0.0" or "6.0.2" (no leading "v", no
 # non-digits) that the bleachbit repository tags as "v6.0.0".
@@ -60,513 +70,286 @@ def normalize_commit_range(commit_range: str) -> str:
     return commit_range
 
 
-class BleachbitLanguageManager:
-    """Manages bleachbit.Language module import with lazy initialization."""
-
-    def __init__(self, repo_path: str):
-        """Initialize the manager.
-
-        Args:
-            repo_path: Path to the bleachbit repository
-        """
-        self.repo_path = repo_path
-        self._language_module = None
-
-    def get_language_module(self):
-        """Get bleachbit.Language module, importing only once.
-
-        Returns:
-            bleachbit.Language module
-        """
-        if self._language_module is None:
-            sys.path.insert(0, self.repo_path)
-            import bleachbit.Language
-            self._language_module = bleachbit.Language
-        return self._language_module
-
-    def get_locale_name(self, locale_code: str) -> str:
-        """Convert locale code to human-readable name with Weblate link.
-
-        Args:
-            locale_code: The locale code (e.g., 'de', 'fr')
-
-        Returns:
-            HTML string with name and Weblate link
-        """
-        name = self.get_language_module().native_locale_names.get(locale_code, locale_code)
-        url = WEBLATE_URL_TEMPLATE % locale_code
-        return f'<a href="{url}">{name}</a>'
-
-
-def get_po_files_in_range(repo_path: str, commit_range: str) -> List[str]:
-    """Get list of .po files that were modified in the commit range.
-
-    Args:
-        repo_path: Path to the git repository
-        commit_range: Git commit range (e.g., 'v5.0.0...v5.0.2')
-
-    Returns:
-        List of modified .po file paths
-
-    Raises:
-        SystemExit: If git command fails
-    """
-    try:
-        result = subprocess.run(
-            ['git', 'diff', '--name-only', commit_range, '--', 'po/*.po'],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        files = [f for f in result.stdout.strip().split('\n') if f]
-        return files
-    except subprocess.CalledProcessError as e:
-        sys.stderr.write(
-            f"Error getting changed files: {e}\n"
-            f"git stderr: {e.stderr.strip() if e.stderr else '(none)'}\n"
-        )
-        sys.exit(1)
-
-
-def get_locale_from_filename(filename: str) -> Optional[str]:
-    """Extract locale code from .po filename.
-
-    Args:
-        filename: Path to .po file
-
-    Returns:
-        Locale code or None if not a .po file
-
-    Example:
-        >>> get_locale_from_filename('po/de.po')
-        'de'
-    """
-    basename = os.path.basename(filename)
-    if basename.endswith('.po'):
-        return basename[:-3]
-    return None
-
-
-def is_new_language(repo_path: str, commit_range: str, po_file: str) -> bool:
-    """Check if this is a new language added in this range.
-
-    Args:
-        repo_path: Path to the git repository
-        commit_range: Git commit range
-        po_file: Path to the .po file
-
-    Returns:
-        True if the language is new in this range, False otherwise
-    """
-    try:
-        # Check if file exists in the first commit of the range.
-        # Split on either '..' or '...' (check '...' first so it isn't
-        # mistakenly split as a single '..').
-        start_commit = re.split(r'\.{2,3}', commit_range, maxsplit=1)[0]
-        result = subprocess.run(
-            ['git', 'cat-file', '-e', f'{start_commit}:{po_file}'],
-            cwd=repo_path,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False  # Don't raise exception on non-zero exit code
-        )
-        # If exit code is 0, file existed; if non-zero, it didn't exist
-        return result.returncode != 0
-    except (OSError, subprocess.SubprocessError) as e:
-        print(f"Error checking if {po_file} is new: {e}", file=sys.stderr)
-        return False
-
-
-def count_msgstr_changes(repo_path: str, commit_range: str, po_file: str) -> int:
-    """Count non-empty msgstr changes in a .po file.
-
-    Args:
-        repo_path: Path to the git repository
-        commit_range: Git commit range
-        po_file: Path to the .po file
-
-    Returns:
-        Number of non-empty msgstr changes
-    """
-    try:
-        result = subprocess.run(
-            ['git', 'diff', commit_range, '--', po_file],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        diff_output = result.stdout
-    except subprocess.CalledProcessError as e:
-        sys.stderr.write(f"Error getting diff for {po_file}: {e}\n")
-        return 0
-
-    return _parse_msgstr_changes(diff_output)
-
-
-def _parse_msgstr_changes(diff_output: str) -> int:
-    """Parse git diff output to count msgstr changes.
-
-    Args:
-        diff_output: Git diff output text
-
-    Returns:
-        Number of non-empty msgstr changes
-    """
-    lines = diff_output.split('\n')
-    count = 0
-    i = 0
-
-    while i < len(lines):
-        line = lines[i]
-
-        if line.startswith('+msgstr "') and not line.startswith('+++'):
-            count += _handle_single_line_msgstr(line)
-        elif line == '+msgstr ""':
-            count += _handle_multiline_msgstr(lines, i)
-
-        i += 1
-
-    return count
-
-
-def _handle_single_line_msgstr(line: str) -> int:
-    """Handle single-line msgstr changes.
-
-    Args:
-        line: The diff line containing msgstr
-
-    Returns:
-        1 if msgstr has content, 0 otherwise
-    """
-    match = MSGSTR_PATTERN.match(line)
-    if match and match.group(1):
-        return 1
-    return 0
-
-
-def _handle_multiline_msgstr(lines: List[str], start_idx: int) -> int:
-    """Handle multi-line msgstr changes.
-
-    Args:
-        lines: All diff lines
-        start_idx: Starting index of the multiline msgstr
-
-    Returns:
-        1 if multiline msgstr has content, 0 otherwise
-    """
-    # Look ahead for continuation lines
-    end_idx = min(start_idx + MAX_LOOKAHEAD_LINES, len(lines))
-
-    for j in range(start_idx + 1, end_idx):
-        if not lines[j].startswith('+'):
-            break
-
-        if lines[j] != '+""':
-            content_match = MULTILINE_MSGSTR_PATTERN.match(lines[j])
-            if content_match and content_match.group(1):
-                return 1
-
-    return 0
-
-def display_summary(language_changes: Dict[str, int], new_languages: List[str], lang_manager: BleachbitLanguageManager) -> None:
-    """Display summary of translation changes.
-
-    Args:
-        language_changes: Dictionary mapping locale codes to change counts
-        new_languages: List of newly added locale codes
-    """
-    total_languages = len(language_changes)
-    total_changes = sum(language_changes.values())
-
-    if total_changes == 0 and not new_languages:
-        print("No translation changes found in this range.")
-        return
-
-    summary_parts = []
-
-    if total_changes > 0:
-        summary_parts.append(_format_changes_summary(total_languages, total_changes))
-        summary_parts.append(_format_top_languages(language_changes, lang_manager))
-
-    if new_languages:
-        summary_parts.append(_format_new_languages(new_languages, lang_manager))
-
-    print(" ".join(summary_parts))
-
-
-def _format_changes_summary(total_languages: int, total_changes: int) -> str:
-    """Format the main changes summary.
-
-    Args:
-        total_languages: Number of languages with changes
-        total_changes: Total number of changes
-
-    Returns:
-        Formatted summary string
-    """
-    lang_text = f"{total_languages} language{'s' if total_languages != 1 else ''}"
-    verb_text = f"{'were' if total_languages != 1 else 'was'}"
-    change_text = f"{total_changes} change{'s' if total_changes != 1 else ''}"
-
-    return f"{lang_text} {verb_text} updated with {change_text}.\n"
-
-
-def _format_top_languages(language_changes: Dict[str, int], lang_manager: BleachbitLanguageManager) -> str:
-    """Format the top languages summary.
-
-    Args:
-        language_changes: Dictionary mapping locale codes to change counts
-
-    Returns:
-        Formatted top languages string or empty string if no changes
-    """
-    if not language_changes:
-        return ""
-
-    sorted_languages = sorted(
-        language_changes.items(),
-        key=lambda x: x[1],
-        reverse=True
-    )
-
-    top_count = min(3, len(sorted_languages))
-    top_langs = []
-
-    for i in range(top_count):
-        locale, count = sorted_languages[i]
-        name = lang_manager.get_locale_name(locale)
-        top_langs.append(f"{name} ({count})")
-
-    if len(top_langs) == 1:
-        return f"The most active was {top_langs[0]}\n"
+def git_output(repo_path: Path, *args: str) -> str:
+    """Run Git in the translation repository and return its output."""
+    return subprocess.run(
+        ['git', *args], cwd=repo_path, capture_output=True,
+        encoding='utf-8', check=True
+    ).stdout
+
+
+def comparison_refs(repo_path: Path, commit_range: str) -> tuple[str, str | None]:
+    """Resolve the same snapshots Git diff uses, including the merge base."""
+    start, sep, end = normalize_commit_range(commit_range).partition('...')
+    if not sep:
+        start, sep, end = start.partition('..')
+
+    start = git_output(repo_path, 'rev-parse', '--verify', '--end-of-options',
+                       f'{start or "HEAD"}^{{commit}}').strip()
+    if not sep:
+        return start, None
+
+    end = git_output(repo_path, 'rev-parse', '--verify', '--end-of-options',
+                     f'{end or "HEAD"}^{{commit}}').strip()
+    if sep == '...':
+        start = git_output(repo_path, 'merge-base', start, end).strip()
+    return start, end
+
+
+def translated_messages(catalog: str) -> dict:
+    """Map translated messages by context and source text to their translations."""
+    return {
+        (entry.msgctxt, entry.msgid): (entry.msgstr, entry.msgstr_plural)
+        for entry in pofile(catalog).translated_entries()
+    }
+
+
+def read_catalog(repo_path: Path, ref: str | None, filename: str) -> dict:
+    """Read translated messages from a committed catalog or the worktree."""
+    if ref is None:
+        catalog = (repo_path / filename).read_text(encoding='utf-8')
     else:
-        return f"The most active were {', '.join(top_langs[:-1])} and {top_langs[-1]}\n"
+        catalog = git_output(repo_path, 'show', f'{ref}:{filename}')
+    try:
+        return translated_messages(catalog)
+    except OSError as error:
+        raise ValueError(f'Cannot parse {filename} at {ref or "the worktree"}: {error}') from error
 
 
-def _format_new_languages(new_languages: List[str], lang_manager: BleachbitLanguageManager) -> str:
-    """Format the new languages summary.
+def get_translation_changes(
+    repo_path: Path, commit_range: str
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Return counts for new and existing languages, respectively."""
+    start, end = comparison_refs(repo_path, commit_range)
+    refs = [start, end] if end is not None else [start]
+    paths = git_output(
+        repo_path, 'diff', '--name-status', '--diff-filter=AM', '--no-renames',
+        '-z', *refs, '--', ':(glob)po/*.po'
+    ).split('\0')[:-1]
 
-    Args:
-        new_languages: List of newly added locale codes
+    new_languages = {}
+    updated_languages = {}
+    for status, filename in zip(paths[::2], paths[1::2]):
+        after = read_catalog(repo_path, end, filename)
+        before = {} if status == 'A' else read_catalog(repo_path, start, filename)
+        count = sum(before.get(key) != translation for key, translation in after.items())
+        if count:
+            locale = Path(filename).stem
+            changes = new_languages if status == 'A' else updated_languages
+            changes[locale] = count
 
-    Returns:
-        Formatted new languages string
-    """
-    lang_plural = "s" if len(new_languages) > 1 else ""
-    sorted_langs = sorted(new_languages)
-    lang_names = [lang_manager.get_locale_name(lang) for lang in sorted_langs]
+    return new_languages, updated_languages
 
-    return f"New language{lang_plural} added: {', '.join(lang_names)}\n"
+
+def language_link(locale: str) -> str:
+    """Link the language's English display name to its Weblate page."""
+    name = RELEASE_NOTE_NAMES.get(locale)
+    if name is None:
+        try:
+            name = Locale.parse(locale).english_name or locale
+        except (UnknownLocaleError, ValueError):
+            name = locale
+    url = WEBLATE_URL_TEMPLATE % quote(locale, safe='')
+    return f'<a href="{url}">{html.escape(name)}</a>'
+
+
+def join_names(names: list[str]) -> str:
+    """Join a list of names in English prose."""
+    if len(names) < 3:
+        return ' and '.join(names)
+    return f"{', '.join(names[:-1])}, and {names[-1]}"
+
+
+def with_count(locale: str, count: int) -> str:
+    """Format a linked language name and its translation count."""
+    return f'{language_link(locale)} ({count:,})'
+
+
+def string_count(count: int) -> str:
+    """Format the count and unit for a set of translated messages."""
+    unit = 'string' if count == 1 else 'strings'
+    return f'{count:,} {unit}'
+
+
+def format_summary(new_languages: dict[str, int], updated_languages: dict[str, int]) -> str:
+    """Format a release-note paragraph with new languages first."""
+    sentences = []
+    if len(new_languages) == 1:
+        locale, count = next(iter(new_languages.items()))
+        sentences.append(f'Added the {language_link(locale)} translation ({string_count(count)}).')
+    elif new_languages:
+        names = [
+            f'{language_link(locale)} ({string_count(count)})'
+            for locale, count in sorted(new_languages.items())
+        ]
+        sentences.append(f'Added translations for {join_names(names)}.')
+
+    if updated_languages:
+        total = string_count(sum(updated_languages.values()))
+        if len(updated_languages) == 1:
+            locale = next(iter(updated_languages))
+            sentences.append(f'Updated {total} in the {language_link(locale)} translation.')
+        else:
+            others = ' other' if new_languages else ''
+            sentences.append(f'Updated {total} across {len(updated_languages)}{others} languages.')
+            ranked = sorted(updated_languages.items(), key=lambda item: (-item[1], item[0]))
+            names = [with_count(locale, count) for locale, count in ranked[:3]]
+            sentences.append(f'The largest updates were in {join_names(names)}.')
+
+    if not sentences:
+        return 'No translation changes found in this range.'
+    return f'<p>{" ".join(sentences)}</p>'
 
 
 def main() -> None:
-    """Main function."""
+    """Summarize a Git range for the release notes."""
     parser = argparse.ArgumentParser(
-        description='Summarize translation changes over a git commit range'
+        description='Summarize translation changes in HTML for release notes'
     )
     parser.add_argument(
         'commit_range',
         help='Git commit range (e.g., 6.0.0..6.0.2 or v5.0.0...v5.0.2). '
              'Bare version numbers are auto-prefixed with "v".'
     )
-    parser.add_argument(
-        '--repo-path',
-        required=True,
-        help='Path to bleachbit repository'
-    )
-
+    parser.add_argument('--repo-path', required=True, type=Path,
+                        help='Path to the BleachBit repository')
     args = parser.parse_args()
 
-    repo_path = os.path.abspath(os.path.expanduser(args.repo_path))
-    if not os.path.isdir(repo_path):
-        sys.stderr.write(f"Repository path does not exist: {repo_path}\n")
-        sys.exit(1)
-
-    commit_range = normalize_commit_range(args.commit_range)
-
-    # Initialize language manager
-    lang_manager = BleachbitLanguageManager(repo_path)
-
-    # Get list of modified .po files
-    po_files = get_po_files_in_range(repo_path, commit_range)
-
-    if not po_files:
-        print("No translation files were modified in this range.")
-        return
-
-    # Count changes per language and track new languages
-    language_changes: Dict[str, int] = {}
-    new_languages: List[str] = []
-
-    for po_file in po_files:
-        locale = get_locale_from_filename(po_file)
-        if not locale:
-            continue
-
-        # Check if new language (regardless of whether it has changes)
-        if is_new_language(repo_path, commit_range, po_file):
-            new_languages.append(locale)
-
-        # Count changes
-        changes = count_msgstr_changes(repo_path, commit_range, po_file)
-        if changes > 0:
-            language_changes[locale] = changes
-
-    display_summary(language_changes, new_languages, lang_manager)
+    try:
+        new_languages, updated_languages = get_translation_changes(
+            args.repo_path.expanduser(), args.commit_range
+        )
+    except subprocess.CalledProcessError as error:
+        parser.exit(1, f'{error.stderr.strip() or error}\n')
+    except (OSError, ValueError) as error:
+        parser.exit(1, f'{error}\n')
+    print(format_summary(new_languages, updated_languages))
 
 
 class TestSummarizeTranslationChanges(unittest.TestCase):
-    """Test summarize_translation_changes functionality."""
+    """Test catalog comparisons and release-note formatting."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Set up a temporary git repository for testing."""
-        cls.test_dir = tempfile.mkdtemp(prefix='bleachbit-test-')
-        os.chdir(cls.test_dir)
+        cls.repo_path = Path(tempfile.mkdtemp(prefix='bleachbit-test-'))
+        cls.addClassCleanup(shutil.rmtree, cls.repo_path)
 
-        # Initialize git repo
-        subprocess.run(['git', 'init'], check=True, capture_output=True)
-        subprocess.run(['git', 'config', 'user.name', 'Test User'], check=True)
-        subprocess.run(['git', 'config', 'user.email', 'test@example.com'], check=True)
-        subprocess.run(['git', 'config', 'commit.gpgsign', 'false'], check=True)  # Disable GPG signing
+        git_output(cls.repo_path, 'init', '-b', 'main')
+        git_output(cls.repo_path, 'config', 'user.name', 'Test User')
+        git_output(cls.repo_path, 'config', 'user.email', 'test@example.com')
+        git_output(cls.repo_path, 'config', 'commit.gpgsign', 'false')
 
-        # Create initial commit
-        os.makedirs('po', exist_ok=True)
-        with open('po/.gitkeep', 'w', encoding='utf-8'):
-            pass
-        subprocess.run(['git', 'add', 'po/.gitkeep'], check=True)
-        subprocess.run(['git', 'commit', '-m', 'Initial commit'], check=True)
+        po_dir = cls.repo_path / 'po'
+        po_dir.mkdir()
+        original = r"""
+msgid ""
+msgstr ""
+"Project-Id-Version: Old\n"
 
-        # Create test files in a feature branch
-        subprocess.run(['git', 'checkout', '-b', 'test-branch'], check=True)
+msgctxt "verb"
+msgid "Clean"
+msgstr "Reinigen"
 
-        # Add some .po files
-        po_files = {
-            'po/en_GB.po': 'msgid "test"\nmsgstr "test"',
-            'po/el.po': 'msgid "test"\nmsgstr "δοκιμή"',
-            'po/de.po': 'msgid "test"\nmsgstr "Test"',
-            'po/si.po': 'msgid "test"\nmsgstr "පරීක්ෂාව"'  # Sinhala
-        }
+msgctxt "adjective"
+msgid "Clean"
+msgstr "Sauber"
 
-        for filename, content in po_files.items():
-            with open(filename, 'w', encoding='utf-8') as f:
-                f.write(content)
-            subprocess.run(['git', 'add', filename], check=True)
+msgid "Welcome"
+msgstr ""
+"Hallo"
+" Welt"
 
-        # First commit with multiple files
-        subprocess.run(['git', 'commit', '-m', 'Add initial translations'], check=True)
+msgid "%d file"
+msgid_plural "%d files"
+msgstr[0] "%d Datei"
+msgstr[1] "%d Dateien"
 
-        # Make some changes for second commit
-        with open('po/el.po', 'a', encoding='utf-8') as f:
-            f.write('\nmsgid "new"\nmsgstr "νέο"')
-        with open('po/de.po', 'a', encoding='utf-8') as f:
-            f.write('\nmsgid "new"\nmsgstr "neu"')
+#, fuzzy
+msgid "Approve"
+msgstr "Bestätigen"
 
-        # Create a third commit with more changes
-        for i in range(18):  # 18 changes as per test case
-            with open('po/de.po', 'a', encoding='utf-8') as f:
-                f.write(f'\nmsgid "new_{i}"\nmsgstr "neu_{i}"')
+#, fuzzy
+msgid "Review"
+msgstr "Prüfen"
 
-        subprocess.run(['git', 'add', 'po/de.po', 'po/el.po'], check=True)
-        subprocess.run(['git', 'commit', '-m', 'Update translations'], check=True)
+#~ msgid "Legacy"
+#~ msgstr "Alt"
+"""
+        def write(name, content):
+            (po_dir / name).write_text(content, encoding='utf-8')
 
-        # Get the commit hashes for testing
-        result = subprocess.run(
-            ['git', 'log', '--pretty=format:%H'],
-            capture_output=True, text=True, check=True
-        )
-        commits = result.stdout.strip().split('\n')
-        cls.commit1 = commits[1]  # First commit with initial files
-        cls.commit2 = commits[0]  # Most recent commit with changes
+        write('de.po', original)
+        write('fr.po', 'msgid "Welcome"\nmsgstr "Bonjour tout le monde"\n')
+        write('tr.po', 'msgid "Welcome"\nmsgstr "Hoş geldiniz"\n')
+        git_output(cls.repo_path, 'add', 'po')
+        git_output(cls.repo_path, 'commit', '-m', 'Add initial translations')
+        git_output(cls.repo_path, 'tag', 'v5.0.0')
 
-        # Create a tag for version testing
-        subprocess.run(['git', 'tag', 'v5.0.0', cls.commit1], check=True)
-        subprocess.run(['git', 'tag', 'v5.0.1', cls.commit2], check=True)
+        updated = (original
+                   .replace('Version: Old', 'Version: New')
+                   .replace('Reinigen', 'Säubern')
+                   .replace(' Welt"', ' zusammen"')
+                   .replace('%d Datei', '%d bereinigte Datei')
+                   .replace('#, fuzzy\nmsgid "Approve"', 'msgid "Approve"')
+                   .replace('Prüfen', 'Überprüfen')
+                   .replace('#~ msgstr "Alt"', '#~ msgstr "Veraltet"'))
+        write('de.po', updated)
+        write('fr.po', 'msgid "Welcome"\nmsgstr ""\n"Bonjour tout "\n"le monde"\n')
+        write('kab.po', 'msgid "Welcome"\nmsgstr "Ansuf"\n')
+        write('eo.po', 'msgid "Welcome"\nmsgstr ""\n')
+        (po_dir / 'tr.po').unlink()
+        git_output(cls.repo_path, 'add', 'po')
+        git_output(cls.repo_path, 'commit', '-m', 'Update translations')
+        git_output(cls.repo_path, 'tag', 'v5.0.1')
 
-        # Create a new .po file that doesn't exist in the first commit
-        # but is added in the second commit for testing is_new_language
-        cls.new_po_file = 'po/fr.po'
-        with open(cls.new_po_file, 'w', encoding='utf-8') as f:
-            f.write('msgid "test"\nmsgstr "test"')
-        subprocess.run(['git', 'add', cls.new_po_file], check=True)
-        subprocess.run(['git', 'commit', '-m', 'Add French translation'], check=True)
-        cls.commit3 = subprocess.run(
-            ['git', 'rev-parse', 'HEAD'],
-            capture_output=True, text=True, check=True
-        ).stdout.strip()
+        git_output(cls.repo_path, 'checkout', '-b', 'diverged', 'v5.0.0')
+        write('kab.po', 'msgid "Welcome"\nmsgstr "Ansuf"\n')
+        git_output(cls.repo_path, 'add', 'po/kab.po')
+        git_output(cls.repo_path, 'commit', '-m', 'Add Kabyle on another branch')
+        git_output(cls.repo_path, 'checkout', 'main')
 
-    def test_get_po_files_in_range(self) -> None:
-        """Test getting PO files in a commit range."""
-        files = get_po_files_in_range(
-            self.test_dir,
-            f'{self.commit1}...{self.commit2}'
-        )
+    def test_count_translation_changes(self) -> None:
+        """Count multiline, plural, and context-specific edits once per message."""
         self.assertEqual(
-            sorted(files),
-            ['po/de.po', 'po/el.po']
+            get_translation_changes(self.repo_path, '5.0.0..5.0.1'),
+            ({'kab': 1}, {'de': 4}),
         )
 
-    def test_is_new_language(self) -> None:
-        """Test detecting new languages in a version range."""
-        # si.po was added in the initial commit, so it should NOT be detected as new
-        # (it exists in the starting commit of the range)
-        self.assertFalse(
-            is_new_language(
-                self.test_dir,
-                'v5.0.0...v5.0.1',
-                'po/si.po'
-            )
+    def test_three_dot_range_uses_merge_base(self) -> None:
+        """Classify new catalogs using the same baseline as the comparison."""
+        self.assertEqual(
+            get_translation_changes(self.repo_path, 'diverged...v5.0.1'),
+            ({'kab': 1}, {'de': 4}),
         )
 
-        # Test with the new file created in setUpClass
-        self.assertTrue(
-            is_new_language(
-                self.test_dir,
-                f'{self.commit2}...{self.commit3}',
-                self.new_po_file
-            )
-        )
+    def test_single_ref_uses_worktree(self) -> None:
+        """Include uncommitted translation changes when given one ref."""
+        filename = self.repo_path / 'po/fr.po'
+        original = filename.read_text(encoding='utf-8')
+        self.addCleanup(filename.write_text, original, encoding='utf-8')
+        filename.write_text('msgid "Welcome"\nmsgstr "Bienvenue"\n', encoding='utf-8')
+        self.assertEqual(get_translation_changes(self.repo_path, 'v5.0.1'), ({}, {'fr': 1}))
 
     def test_normalize_commit_range(self) -> None:
-        """Test normalization of bare version numbers to ``v``-prefixed tags."""
-        self.assertEqual(normalize_commit_range('6.0.0..6.0.2'),
-                         'v6.0.0..v6.0.2')
-        self.assertEqual(normalize_commit_range('6.0.0...6.0.2'),
-                         'v6.0.0...v6.0.2')
-        self.assertEqual(normalize_commit_range('v6.0.0..v6.0.2'),
-                         'v6.0.0..v6.0.2')
-        # Non-version refs are left untouched.
-        self.assertEqual(normalize_commit_range('HEAD..main'),
-                         'HEAD..main')
-        self.assertEqual(normalize_commit_range('abc123..def456'),
-                         'abc123..def456')
-        # Single bare version.
+        """Allow bare release versions alongside arbitrary Git refs."""
+        self.assertEqual(normalize_commit_range('6.0.0...6.0.2'), 'v6.0.0...v6.0.2')
+        self.assertEqual(normalize_commit_range('v6.0.0..v6.0.2'), 'v6.0.0..v6.0.2')
+        self.assertEqual(normalize_commit_range('HEAD..main'), 'HEAD..main')
         self.assertEqual(normalize_commit_range('6.0.0'), 'v6.0.0')
 
-    def test_count_msgstr_changes(self) -> None:
-        """Test counting msgstr changes in a commit."""
-        # Count changes in de.po (should be 20: 1 from the first update + 18 from the loop + 1 from the initial add)
-        count = count_msgstr_changes(
-            self.test_dir,
-            f'{self.commit1}...{self.commit2}',
-            'po/de.po'
+    def test_format_summary(self) -> None:
+        """Lead with the new language and rank existing updates by count."""
+        summary = format_summary({'kab': 439}, {'zh_TW': 35, 'ro': 1000})
+        self.assertTrue(summary.startswith(
+            '<p>Added the <a href="https://hosted.weblate.org/projects/bleachbit/main/kab/">'
+            'Kabyle (Tazwawt)</a> translation (439 strings). '
+            'Updated 1,035 strings across 2 other languages. '
+        ))
+        self.assertLess(
+            summary.index('Romanian</a> (1,000)'),
+            summary.index('Traditional Chinese</a> (35)'),
         )
-        self.assertEqual(count, 20)
-
-        # el.po should have 2 changes (1 from the initial add, 1 from the update)
-        count = count_msgstr_changes(
-            self.test_dir,
-            f'{self.commit1}...{self.commit2}',
-            'po/el.po'
-        )
-        self.assertEqual(count, 2)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        """Clean up the temporary directory."""
-        shutil.rmtree(cls.test_dir, ignore_errors=True)
+        self.assertTrue(summary.endswith('.</p>'))
 
 
 if __name__ == '__main__':
