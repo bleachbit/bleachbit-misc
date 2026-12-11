@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 
 # https://en.wikipedia.org/wiki/Linux_Mint_version_history
 UBUNTU_TO_MINT = {
+    'Ubuntu 26.04 LTS (Resolute Raccoon)': ['Linux Mint 27 (Adrien)'],
     'Ubuntu 24.04 LTS (Noble Numbat)': ['Linux Mint 22 - 22.3 (Wilma - Zena)'],
     'Ubuntu 22.04 LTS (Jammy Jellyfish)': ['Linux Mint 21 - 21.3 (Vanessa - Virginia)'],
     'Ubuntu 20.04 LTS (Focal Fossa)': ['Linux Mint 20 - 20.3 (Ulyana - Una)'],
